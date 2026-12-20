@@ -1218,6 +1218,8 @@ pub struct ContextRefreshRequest {
     pub clear_sent: bool,
     pub clear_confirmed: bool,
     pub clear_sent_at: Option<Instant>,
+    pub clear_pre_fingerprint: Option<u64>,
+    pub clear_confirmed_input_at: Option<Instant>,
     pub target_session_id: Option<String>,
     pub restore_at: Option<Instant>,
 }
@@ -1312,6 +1314,8 @@ impl ContextRefreshToolHandler {
             clear_sent: false,
             clear_confirmed: false,
             clear_sent_at: None,
+            clear_pre_fingerprint: None,
+            clear_confirmed_input_at: None,
             target_session_id: None,
             restore_at: None,
         };

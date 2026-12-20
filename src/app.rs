@@ -348,14 +348,20 @@ fn advance_context_refresh_request(
     request: &mut tttt_mcp::ContextRefreshRequest,
     now: Instant,
     clear_confirmed: bool,
+    pre_clear_fingerprint: Option<u64>,
     mut inject: impl FnMut(&str, &str) -> bool,
 ) -> bool {
     let mut clear_just_sent = false;
     if !request.clear_sent && now >= request.clear_at {
+        let Some(fingerprint) = pre_clear_fingerprint else {
+            return false;
+        };
         if inject("/clear", "clear") {
             request.clear_sent = true;
             request.clear_confirmed = false;
             request.clear_sent_at = Some(now);
+            request.clear_pre_fingerprint = Some(fingerprint);
+            request.clear_confirmed_input_at = None;
             request.restore_at = None;
             clear_just_sent = true;
         }
@@ -375,7 +381,7 @@ fn advance_context_refresh_request(
         if now >= clear_sent_at + CONTEXT_REFRESH_CLEAR_TIMEOUT {
             return true;
         }
-        if !clear_confirmed {
+        if !clear_confirmed || request.clear_pre_fingerprint.is_none() {
             return false;
         }
         request.clear_confirmed = true;
@@ -392,12 +398,286 @@ fn advance_context_refresh_request(
     if !restore_due {
         return false;
     }
+    if !clear_confirmed || request.clear_pre_fingerprint.is_none() {
+        request.clear_confirmed = false;
+        request.restore_at = None;
+        return false;
+    }
 
     let instruction = format!(
         "CONTEXT REFRESH: Please read {} to restore the context, then continue from the handoff.",
         request.filename
     );
     inject(&instruction, "restore")
+}
+
+fn context_refresh_target_id(
+    request: &tttt_mcp::ContextRefreshRequest,
+    session_order: &[String],
+) -> Option<String> {
+    request.target_session_id.clone().or_else(|| {
+        if request.clear_sent {
+            None
+        } else {
+            session_order.first().cloned()
+        }
+    })
+}
+
+fn context_refresh_screen_fingerprint<B: tttt_pty::PtyBackend>(
+    sessions: &SessionManager<B>,
+    session_id: &str,
+) -> Option<u64> {
+    match sessions.get(session_id) {
+        Ok(session) => crate::injected_enter::session_screen_fingerprint(session),
+        Err(_) => None,
+    }
+}
+
+fn context_refresh_clear_confirmed<B: tttt_pty::PtyBackend>(
+    sessions: &SessionManager<B>,
+    session_id: &str,
+    pre_clear_fingerprint: u64,
+) -> bool {
+    match sessions.get(session_id) {
+        Ok(session) => crate::injected_enter::session_post_clear_idle_transition(
+            session,
+            pre_clear_fingerprint,
+        ),
+        Err(_) => false,
+    }
+}
+
+fn context_refresh_restore_confirmed<B: tttt_pty::PtyBackend>(
+    sessions: &SessionManager<B>,
+    session_id: &str,
+) -> bool {
+    match sessions.get(session_id) {
+        Ok(session) => crate::injected_enter::session_post_clear_idle(session),
+        Err(_) => false,
+    }
+}
+
+fn context_refresh_target_gone<B: tttt_pty::PtyBackend>(
+    sessions: &SessionManager<B>,
+    session_id: &str,
+) -> bool {
+    match sessions.get(session_id) {
+        Ok(session) => session.status() != &SessionStatus::Running,
+        Err(_) => true,
+    }
+}
+
+fn context_refresh_log(
+    logger: &mut impl LogSink,
+    session_id: String,
+    message: impl Into<String>,
+) {
+    let _ = logger.log_event(&LogEvent::new(
+        session_id,
+        LogDirection::Meta,
+        message.into().into_bytes(),
+    ));
+}
+
+fn inject_context_refresh_text<B: tttt_pty::PtyBackend>(
+    sessions: &mut SessionManager<B>,
+    pending_delayed_enters: &mut Vec<PendingEnter>,
+    logger: &mut impl LogSink,
+    session_id: &str,
+    text: &str,
+    stage: &str,
+    now: Instant,
+) -> bool {
+    let pending = sessions.get_mut(session_id).ok().and_then(|session| {
+        session
+            .send_injection(text)
+            .ok()
+            .map(|()| PendingEnter::new(session, text, now.max(session.last_input_time())))
+    });
+    let sent = pending.is_some();
+    if let Some(pending) = pending {
+        pending_delayed_enters.push(pending);
+        context_refresh_log(
+            logger,
+            session_id.to_string(),
+            format!("[CONTEXT-REFRESH] {stage}: {text}"),
+        );
+    }
+    sent
+}
+
+fn drain_context_refresh_requests_impl<B: tttt_pty::PtyBackend>(
+    requests: &mut std::collections::VecDeque<tttt_mcp::ContextRefreshRequest>,
+    sessions: &mut SessionManager<B>,
+    session_order: &[String],
+    pending_delayed_enters: &mut Vec<PendingEnter>,
+    logger: &mut impl LogSink,
+    now: Instant,
+    input_waiting: &impl Fn(&str) -> bool,
+) {
+    let mut in_flight_targets = std::collections::HashSet::new();
+    let mut owned_targets = std::collections::HashSet::new();
+    for request in requests.iter() {
+        if request.clear_sent {
+            if let Some(target_id) = request.target_session_id.clone() {
+                in_flight_targets.insert(target_id);
+            }
+        }
+    }
+
+    let mut remaining = std::collections::VecDeque::new();
+    while let Some(mut request) = requests.pop_front() {
+        let target_id = context_refresh_target_id(&request, session_order);
+        let log_session_id = target_id.clone().unwrap_or_default();
+        let Some(target_id) = target_id else {
+            if request.clear_sent || request.clear_confirmed {
+                let message = if request.clear_confirmed {
+                    "[CONTEXT-REFRESH] target gone after confirmation, dropping request"
+                } else {
+                    "[CONTEXT-REFRESH] target gone, dropping request"
+                };
+                context_refresh_log(logger, log_session_id, message);
+            } else {
+                remaining.push_back(request);
+            }
+            continue;
+        };
+
+        if context_refresh_target_gone(sessions, &target_id) {
+            if request.target_session_id.is_none() && !request.clear_sent {
+                remaining.push_back(request);
+            } else {
+                let message = if request.clear_confirmed {
+                    "[CONTEXT-REFRESH] target gone after confirmation, dropping request"
+                } else {
+                    "[CONTEXT-REFRESH] target gone, dropping request"
+                };
+                context_refresh_log(logger, log_session_id, message);
+            }
+            continue;
+        }
+
+        if request.clear_sent {
+            if owned_targets.contains(&target_id) {
+                remaining.push_back(request);
+                continue;
+            }
+            owned_targets.insert(target_id.clone());
+        } else {
+            if in_flight_targets.contains(&target_id) || owned_targets.contains(&target_id) {
+                remaining.push_back(request);
+                continue;
+            }
+            if now >= request.clear_at {
+                owned_targets.insert(target_id.clone());
+            }
+        }
+
+        let pre_clear_fingerprint = if !request.clear_sent && now >= request.clear_at {
+            context_refresh_screen_fingerprint(sessions, &target_id)
+        } else {
+            None
+        };
+        let observed_input_at = sessions
+            .get(&target_id)
+            .ok()
+            .map(|session| session.last_input_time());
+        let expected_clear_input = pending_delayed_enters.iter().any(|enter| {
+            enter.injection_input_at(&target_id, "/clear") == observed_input_at
+        });
+        let mut clear_confirmed = if request.clear_sent {
+            if request.clear_confirmed {
+                context_refresh_restore_confirmed(sessions, &target_id)
+            } else {
+                request.clear_pre_fingerprint.is_some_and(|fingerprint| {
+                    context_refresh_clear_confirmed(sessions, &target_id, fingerprint)
+                })
+            }
+        } else {
+            false
+        };
+        let mut input_valid = observed_input_at.is_some() && !input_waiting(&target_id);
+        if request.clear_sent {
+            match (request.clear_confirmed_input_at, observed_input_at) {
+                (Some(baseline), Some(observed)) if observed != baseline => {
+                    if expected_clear_input {
+                        request.clear_confirmed_input_at = observed_input_at;
+                    } else {
+                        input_valid = false;
+                    }
+                }
+                (Some(_), Some(_)) => {}
+                _ => input_valid = false,
+            }
+        }
+        if !input_valid {
+            clear_confirmed = false;
+        }
+
+        let was_confirmed = request.clear_confirmed;
+        let clear_was_sent = request.clear_sent;
+        let clear_sent_at = request.clear_sent_at;
+        let complete = advance_context_refresh_request(
+            &mut request,
+            now,
+            clear_confirmed,
+            pre_clear_fingerprint,
+            |text, stage| {
+                inject_context_refresh_text(
+                    sessions,
+                    pending_delayed_enters,
+                    logger,
+                    &target_id,
+                    text,
+                    stage,
+                    now,
+                )
+            },
+        );
+        if request.clear_sent && !clear_was_sent {
+            request.target_session_id = Some(target_id.clone());
+            if let Some(sent_at) = sessions
+                .get(&target_id)
+                .ok()
+                .map(|session| session.last_input_time())
+            {
+                request.clear_sent_at = Some(sent_at);
+                request.clear_confirmed_input_at = Some(sent_at);
+            }
+            in_flight_targets.insert(target_id.clone());
+            owned_targets.insert(target_id.clone());
+        }
+        if request.clear_confirmed && !was_confirmed {
+            if let Some(sent) = request.clear_sent_at {
+                context_refresh_log(
+                    logger,
+                    log_session_id.clone(),
+                    format!(
+                        "[CONTEXT-REFRESH] clear confirmed after {}s",
+                        now.saturating_duration_since(sent).as_secs()
+                    ),
+                );
+            }
+        }
+        let deadline_reached = request.clear_sent
+            && !request.clear_confirmed
+            && clear_sent_at.or(request.clear_sent_at).is_some_and(|sent| {
+                now >= sent + CONTEXT_REFRESH_CLEAR_TIMEOUT
+            });
+        if deadline_reached {
+            context_refresh_log(
+                logger,
+                log_session_id,
+                "[CONTEXT-REFRESH] clear not confirmed, dropping request",
+            );
+            continue;
+        }
+        if !complete {
+            remaining.push_back(request);
+        }
+    }
+    *requests = remaining;
 }
 
 /// Toggle a session's pinned-visible (sticky) state.
@@ -3758,46 +4038,6 @@ impl App {
         );
     }
 
-    fn context_refresh_clear_confirmed(&self, session_id: &str) -> bool {
-        let mgr = self.sessions.lock().unwrap();
-        let Ok(session) = mgr.get(session_id) else {
-            return false;
-        };
-        crate::injected_enter::session_post_clear_idle(session)
-    }
-
-    fn inject_context_refresh_text(
-        &mut self,
-        text: &str,
-        stage: &str,
-        target_session_id: Option<&str>,
-    ) -> bool {
-        let session_id = target_session_id
-            .map(str::to_owned)
-            .or_else(|| self.session_order.first().cloned());
-        let Some(session_id) = session_id else {
-            return false;
-        };
-        let pending = {
-            let mut mgr = self.sessions.lock().unwrap();
-            mgr.get_mut(&session_id).ok().and_then(|session| {
-                session.send_injection(text).ok().map(|()| {
-                    PendingEnter::new(session, text, Instant::now())
-                })
-            })
-        };
-        let sent = pending.is_some();
-        if let Some(pending) = pending {
-            self.pending_delayed_enters.push(pending);
-            let _ = self.logger.log_event(&LogEvent::new(
-                session_id,
-                LogDirection::Meta,
-                format!("[CONTEXT-REFRESH] {stage}: {text}").into_bytes(),
-            ));
-        }
-        sent
-    }
-
     /// Advance scheduled context refreshes without blocking the event loop.
     fn drain_context_refresh_requests(&mut self) {
         let mut requests = {
@@ -3809,63 +4049,23 @@ impl App {
         }
 
         let now = Instant::now();
-        let mut remaining = std::collections::VecDeque::new();
-        while let Some(mut request) = requests.pop_front() {
-            let target_id = request
-                .target_session_id
-                .clone()
-                .or_else(|| self.session_order.first().cloned());
-            let log_session_id = target_id.clone().unwrap_or_default();
-            let was_confirmed = request.clear_confirmed;
-            let clear_was_sent = request.clear_sent;
-            let clear_sent_at = request.clear_sent_at;
-            let clear_confirmed = clear_was_sent
-                && !request.clear_confirmed
-                && target_id.as_deref().is_some_and(|session_id| {
-                    self.context_refresh_clear_confirmed(session_id)
-                });
-            let deadline_reached = clear_was_sent
-                && !request.clear_confirmed
-                && clear_sent_at.is_some_and(|sent| {
-                    now >= sent + CONTEXT_REFRESH_CLEAR_TIMEOUT
-                });
-            let complete = advance_context_refresh_request(
-                &mut request,
+        let pending_input = &self.pending_input;
+        let input_waiting = |id: &str| {
+            pending_input.get(id).is_some_and(|input| !input.is_empty())
+        };
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            drain_context_refresh_requests_impl(
+                &mut requests,
+                &mut sessions,
+                &self.session_order,
+                &mut self.pending_delayed_enters,
+                &mut self.logger,
                 now,
-                clear_confirmed,
-                |text, stage| {
-                    self.inject_context_refresh_text(text, stage, target_id.as_deref())
-                },
+                &input_waiting,
             );
-            if request.clear_sent && request.target_session_id.is_none() {
-                request.target_session_id = target_id;
-            }
-            if request.clear_confirmed && !was_confirmed {
-                if let Some(sent) = request.clear_sent_at {
-                    let _ = self.logger.log_event(&LogEvent::new(
-                        log_session_id.clone(),
-                        LogDirection::Meta,
-                        format!(
-                            "[CONTEXT-REFRESH] clear confirmed after {}s",
-                            now.saturating_duration_since(sent).as_secs()
-                        )
-                        .into_bytes(),
-                    ));
-                }
-            }
-            if deadline_reached {
-                let _ = self.logger.log_event(&LogEvent::new(
-                    log_session_id,
-                    LogDirection::Meta,
-                    b"[CONTEXT-REFRESH] clear not confirmed, dropping request".to_vec(),
-                ));
-            }
-            if !complete {
-                remaining.push_back(request);
-            }
         }
-
-        self.context_refresh_queue.lock().unwrap().extend(remaining);
+        self.context_refresh_queue.lock().unwrap().extend(requests);
     }
 
     // === MCP proxy management ===
@@ -4351,6 +4551,7 @@ fn copy_to_clipboard_osc52(text: &str) -> ClipboardResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tttt_pty::MockPty;
 
     // Construct only in-memory state, without terminal modes or listeners.
     fn viewer_test_app() -> App {
@@ -6032,9 +6233,64 @@ mod tests {
             clear_sent: false,
             clear_confirmed: false,
             clear_sent_at: None,
+            clear_pre_fingerprint: None,
+            clear_confirmed_input_at: None,
             target_session_id: None,
             restore_at: None,
         }
+    }
+
+    #[derive(Default)]
+    struct ContextRefreshRecordingLog(Vec<LogEvent>);
+
+    impl LogSink for ContextRefreshRecordingLog {
+        fn log_event(&mut self, event: &LogEvent) -> tttt_log::Result<()> {
+            self.0.push(event.clone());
+            Ok(())
+        }
+
+        fn flush(&mut self) -> tttt_log::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn context_refresh_mock_session(id: &str) -> PtySession<MockPty> {
+        PtySession::new(
+            id.to_string(),
+            MockPty::new(80, 24),
+            "claude".to_string(),
+            80,
+            24,
+        )
+    }
+
+    const CONTEXT_REFRESH_POST_CLEAR_SCREEN: &str =
+        include_str!("../tests/fixtures/screen-post-clear.txt");
+
+    fn context_refresh_set_screen(
+        session: &mut PtySession<MockPty>,
+        screen: &str,
+        cursor: (u16, u16),
+    ) {
+        session.inject_screen_data(
+            format!(
+                "\x1b[2J\x1b[H{}\x1b[{};{}H",
+                screen.replace('\n', "\r\n"),
+                cursor.0 + 1,
+                cursor.1 + 1
+            )
+            .as_bytes(),
+        );
+    }
+
+    fn context_refresh_mock_session_with_screen(
+        id: &str,
+        screen: &str,
+        cursor: (u16, u16),
+    ) -> PtySession<MockPty> {
+        let mut session = context_refresh_mock_session(id);
+        context_refresh_set_screen(&mut session, screen, cursor);
+        session
     }
 
     #[test]
@@ -6047,6 +6303,7 @@ mod tests {
             &mut request,
             start + std::time::Duration::from_secs(14),
             false,
+            Some(7),
             |text, stage| {
                 injected.push((stage.to_string(), text.to_string()));
                 true
@@ -6059,6 +6316,7 @@ mod tests {
             &mut request,
             clear_time,
             false,
+            Some(7),
             |text, stage| {
                 injected.push((stage.to_string(), text.to_string()));
                 true
@@ -6073,6 +6331,7 @@ mod tests {
             &mut request,
             clear_time + std::time::Duration::from_secs(12),
             false,
+            Some(7),
             |text, stage| {
                 injected.push((stage.to_string(), text.to_string()));
                 true
@@ -6085,6 +6344,7 @@ mod tests {
             &mut request,
             confirmed_at,
             true,
+            Some(7),
             |text, stage| {
                 injected.push((stage.to_string(), text.to_string()));
                 true
@@ -6099,6 +6359,7 @@ mod tests {
             &mut request,
             confirmed_at + std::time::Duration::from_secs(11),
             true,
+            Some(7),
             |text, stage| {
                 injected.push((stage.to_string(), text.to_string()));
                 true
@@ -6110,6 +6371,7 @@ mod tests {
             &mut request,
             confirmed_at + std::time::Duration::from_secs(12),
             true,
+            Some(7),
             |text, stage| {
                 injected.push((stage.to_string(), text.to_string()));
                 true
@@ -6128,6 +6390,7 @@ mod tests {
             &mut request,
             now,
             false,
+            Some(7),
             |_text, _stage| false,
         ));
         assert!(!request.clear_sent);
@@ -6143,6 +6406,7 @@ mod tests {
             &mut request,
             start,
             false,
+            Some(7),
             |text, stage| {
                 injected.push((stage.to_string(), text.to_string()));
                 true
@@ -6152,6 +6416,7 @@ mod tests {
             &mut request,
             start + CONTEXT_REFRESH_CLEAR_TIMEOUT,
             true,
+            Some(7),
             |text, stage| {
                 injected.push((stage.to_string(), text.to_string()));
                 true
@@ -6159,6 +6424,507 @@ mod tests {
         ));
         assert_eq!(injected.len(), 1);
         assert!(!request.clear_confirmed);
+    }
+
+    #[test]
+    fn test_context_refresh_restore_reverification_failure_waits_again() {
+        let start = Instant::now();
+        let mut request = context_refresh_request(start);
+        let mut injected = Vec::new();
+        assert!(!advance_context_refresh_request(
+            &mut request,
+            start,
+            false,
+            Some(7),
+            |text, stage| {
+                injected.push((stage.to_string(), text.to_string()));
+                true
+            },
+        ));
+        let confirmed_at = start + std::time::Duration::from_secs(1);
+        assert!(!advance_context_refresh_request(
+            &mut request,
+            confirmed_at,
+            true,
+            Some(7),
+            |text, stage| {
+                injected.push((stage.to_string(), text.to_string()));
+                true
+            },
+        ));
+        let restore_at = request.restore_at.unwrap();
+        assert!(!advance_context_refresh_request(
+            &mut request,
+            restore_at,
+            false,
+            Some(7),
+            |text, stage| {
+                injected.push((stage.to_string(), text.to_string()));
+                true
+            },
+        ));
+        assert!(!request.clear_confirmed);
+        assert!(request.restore_at.is_none());
+        assert_eq!(injected.len(), 1);
+        assert!(advance_context_refresh_request(
+            &mut request,
+            start + CONTEXT_REFRESH_CLEAR_TIMEOUT,
+            false,
+            Some(7),
+            |text, stage| {
+                injected.push((stage.to_string(), text.to_string()));
+                true
+            },
+        ));
+        assert_eq!(injected.len(), 1);
+    }
+
+    #[test]
+    fn test_context_refresh_second_due_request_waits_for_in_flight_clear() {
+        let now = Instant::now();
+        let mut requests = std::collections::VecDeque::from([
+            context_refresh_request(now),
+            context_refresh_request(now),
+        ]);
+        let mut sessions = SessionManager::new();
+        sessions
+            .add_session(context_refresh_mock_session("target"))
+            .unwrap();
+        let session_order = vec!["target".to_string()];
+        let mut pending = Vec::new();
+        let mut logger = ContextRefreshRecordingLog::default();
+        drain_context_refresh_requests_impl(
+            &mut requests,
+            &mut sessions,
+            &session_order,
+            &mut pending,
+            &mut logger,
+            now,
+            &|_| false,
+        );
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].clear_sent);
+        assert!(!requests[1].clear_sent);
+        assert_eq!(requests[0].target_session_id.as_deref(), Some("target"));
+        assert_eq!(requests[1].target_session_id, None);
+        assert_eq!(pending.len(), 1);
+        let clear_writes = {
+            let input = &sessions.get("target").unwrap().backend().input_buf;
+            input.windows(6).filter(|w| *w == b"/clear").count()
+        };
+        assert_eq!(clear_writes, 1);
+
+        drain_context_refresh_requests_impl(
+            &mut requests,
+            &mut sessions,
+            &session_order,
+            &mut pending,
+            &mut logger,
+            now,
+            &|_| false,
+        );
+        let clear_writes = {
+            let input = &sessions.get("target").unwrap().backend().input_buf;
+            input.windows(6).filter(|w| *w == b"/clear").count()
+        };
+        assert_eq!(clear_writes, 1);
+        assert_eq!(pending.len(), 1);
+    }
+
+    #[test]
+    fn test_context_refresh_unbound_request_rebinds_before_clear() {
+        let now = Instant::now();
+        let mut sessions = SessionManager::new();
+        sessions
+            .add_session(context_refresh_mock_session("old"))
+            .unwrap();
+        sessions
+            .add_session(context_refresh_mock_session("new"))
+            .unwrap();
+        let mut session_order = vec!["old".to_string(), "new".to_string()];
+        let mut requests = std::collections::VecDeque::from([context_refresh_request(
+            now + std::time::Duration::from_secs(1),
+        )]);
+        let mut pending = Vec::new();
+        let mut logger = ContextRefreshRecordingLog::default();
+        drain_context_refresh_requests_impl(
+            &mut requests,
+            &mut sessions,
+            &session_order,
+            &mut pending,
+            &mut logger,
+            now,
+            &|_| false,
+        );
+        assert_eq!(requests[0].target_session_id, None);
+        assert!(sessions.get("old").unwrap().backend().input_buf.is_empty());
+        sessions.kill_session("old").unwrap();
+        session_order = vec!["new".to_string()];
+        drain_context_refresh_requests_impl(
+            &mut requests,
+            &mut sessions,
+            &session_order,
+            &mut pending,
+            &mut logger,
+            now + std::time::Duration::from_secs(1),
+            &|_| false,
+        );
+        assert!(requests[0].clear_sent);
+        assert_eq!(requests[0].target_session_id.as_deref(), Some("new"));
+        assert!(sessions.get("new").unwrap().backend().input_buf.windows(6).any(|w| w == b"/clear"));
+    }
+
+    #[test]
+    fn test_context_refresh_delayed_enter_uses_actual_write_time() {
+        let stale = Instant::now() - std::time::Duration::from_secs(2);
+        let mut sessions = SessionManager::new();
+        sessions
+            .add_session(context_refresh_mock_session("target"))
+            .unwrap();
+        let session_order = vec!["target".to_string()];
+        let mut requests = std::collections::VecDeque::from([context_refresh_request(stale)]);
+        let mut pending = Vec::new();
+        let mut logger = ContextRefreshRecordingLog::default();
+        drain_context_refresh_requests_impl(
+            &mut requests,
+            &mut sessions,
+            &session_order,
+            &mut pending,
+            &mut logger,
+            stale,
+            &|_| false,
+        );
+        assert!(requests[0].clear_sent);
+        assert_eq!(pending.len(), 1);
+        crate::injected_enter::drain_delayed_enters(
+            &mut pending,
+            &mut sessions,
+            &mut logger,
+            Instant::now(),
+            |_| false,
+        );
+        assert!(!sessions.get("target").unwrap().backend().input_buf.contains(&b'\r'));
+        assert_eq!(pending.len(), 1);
+    }
+
+    #[test]
+    fn test_context_refresh_drain_requires_transition_and_binds_target() {
+        let now = Instant::now();
+        let mut old_rows: Vec<String> = CONTEXT_REFRESH_POST_CLEAR_SCREEN
+            .lines()
+            .map(str::to_string)
+            .collect();
+        old_rows[0] = "  previous conversation".to_string();
+        old_rows[1] = "  ⎿  previous context".to_string();
+        let old_screen = old_rows.join("\n");
+        let mut sessions = SessionManager::new();
+        sessions
+            .add_session(context_refresh_mock_session_with_screen(
+                "target",
+                &old_screen,
+                (4, 2),
+            ))
+            .unwrap();
+        let session_order = vec!["target".to_string()];
+        let mut requests = std::collections::VecDeque::from([context_refresh_request(now)]);
+        let mut pending = Vec::new();
+        let mut logger = ContextRefreshRecordingLog::default();
+        drain_context_refresh_requests_impl(
+            &mut requests,
+            &mut sessions,
+            &session_order,
+            &mut pending,
+            &mut logger,
+            now,
+            &|_| false,
+        );
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].clear_sent);
+        assert_eq!(requests[0].target_session_id.as_deref(), Some("target"));
+        assert!(!requests[0].clear_confirmed);
+
+        drain_context_refresh_requests_impl(
+            &mut requests,
+            &mut sessions,
+            &session_order,
+            &mut pending,
+            &mut logger,
+            now + std::time::Duration::from_millis(50),
+            &|_| false,
+        );
+        assert!(!requests[0].clear_confirmed);
+        assert!(!String::from_utf8_lossy(&sessions.get("target").unwrap().backend().input_buf)
+            .contains("CONTEXT REFRESH"));
+
+        context_refresh_set_screen(
+            sessions.get_mut("target").unwrap(),
+            CONTEXT_REFRESH_POST_CLEAR_SCREEN,
+            (4, 2),
+        );
+        drain_context_refresh_requests_impl(
+            &mut requests,
+            &mut sessions,
+            &session_order,
+            &mut pending,
+            &mut logger,
+            now + std::time::Duration::from_secs(1),
+            &|_| false,
+        );
+        assert!(requests[0].clear_confirmed);
+        assert!(requests[0].restore_at.is_some());
+        assert!(!String::from_utf8_lossy(&sessions.get("target").unwrap().backend().input_buf)
+            .contains("CONTEXT REFRESH"));
+    }
+
+    #[test]
+    fn test_context_refresh_drain_accepts_expected_clear_enter() {
+        let now = Instant::now();
+        let mut old_rows: Vec<String> = CONTEXT_REFRESH_POST_CLEAR_SCREEN
+            .lines()
+            .map(str::to_string)
+            .collect();
+        old_rows[0] = "  previous conversation".to_string();
+        old_rows[1] = "  ⎿  previous context".to_string();
+        let old_screen = old_rows.join("\n");
+        let mut sessions = SessionManager::new();
+        sessions
+            .add_session(context_refresh_mock_session_with_screen(
+                "target",
+                &old_screen,
+                (4, 2),
+            ))
+            .unwrap();
+        let session_order = vec!["target".to_string()];
+        let mut requests = std::collections::VecDeque::from([context_refresh_request(now)]);
+        let mut pending = Vec::new();
+        let mut logger = ContextRefreshRecordingLog::default();
+        drain_context_refresh_requests_impl(
+            &mut requests,
+            &mut sessions,
+            &session_order,
+            &mut pending,
+            &mut logger,
+            now,
+            &|_| false,
+        );
+        assert!(requests[0].clear_sent);
+        let enter_time = Instant::now() + std::time::Duration::from_millis(200);
+        crate::injected_enter::drain_delayed_enters(
+            &mut pending,
+            &mut sessions,
+            &mut logger,
+            enter_time,
+            |_| false,
+        );
+        assert!(sessions.get("target").unwrap().backend().input_buf.contains(&b'\r'));
+        context_refresh_set_screen(
+            sessions.get_mut("target").unwrap(),
+            CONTEXT_REFRESH_POST_CLEAR_SCREEN,
+            (4, 2),
+        );
+        drain_context_refresh_requests_impl(
+            &mut requests,
+            &mut sessions,
+            &session_order,
+            &mut pending,
+            &mut logger,
+            enter_time,
+            &|_| false,
+        );
+        assert!(requests[0].clear_confirmed);
+    }
+
+    #[test]
+    fn test_context_refresh_restore_reverification_does_not_require_another_transition() {
+        let now = Instant::now();
+        let mut sessions = SessionManager::new();
+        sessions
+            .add_session(context_refresh_mock_session_with_screen(
+                "target",
+                CONTEXT_REFRESH_POST_CLEAR_SCREEN,
+                (4, 2),
+            ))
+            .unwrap();
+        let fingerprint = crate::injected_enter::session_screen_fingerprint(
+            sessions.get("target").unwrap(),
+        )
+        .unwrap();
+        let input_at = sessions.get("target").unwrap().last_input_time();
+        let mut request = context_refresh_request(now);
+        request.clear_sent = true;
+        request.clear_confirmed = true;
+        request.clear_sent_at = Some(now);
+        request.clear_pre_fingerprint = Some(fingerprint);
+        request.clear_confirmed_input_at = Some(input_at);
+        request.target_session_id = Some("target".to_string());
+        request.restore_at = Some(now);
+        let mut requests = std::collections::VecDeque::from([request]);
+        let session_order = vec!["target".to_string()];
+        let mut pending = Vec::new();
+        let mut logger = ContextRefreshRecordingLog::default();
+        drain_context_refresh_requests_impl(
+            &mut requests,
+            &mut sessions,
+            &session_order,
+            &mut pending,
+            &mut logger,
+            now,
+            &|_| false,
+        );
+        assert!(requests.is_empty());
+        assert!(String::from_utf8_lossy(&sessions.get("target").unwrap().backend().input_buf)
+            .contains("CONTEXT REFRESH"));
+    }
+
+    #[test]
+    fn test_context_refresh_intervening_input_is_not_rebased_after_reverify_failure() {
+        let now = Instant::now();
+        let mut sessions = SessionManager::new();
+        sessions
+            .add_session(context_refresh_mock_session_with_screen(
+                "target",
+                CONTEXT_REFRESH_POST_CLEAR_SCREEN,
+                (4, 2),
+            ))
+            .unwrap();
+        let input_at = sessions.get("target").unwrap().last_input_time();
+        let mut request = context_refresh_request(now);
+        request.clear_sent = true;
+        request.clear_confirmed = true;
+        request.clear_sent_at = Some(now);
+        request.clear_pre_fingerprint = Some(7);
+        request.clear_confirmed_input_at = Some(input_at);
+        request.target_session_id = Some("target".to_string());
+        request.restore_at = Some(now);
+        sessions
+            .get_mut("target")
+            .unwrap()
+            .send_injection("draft")
+            .unwrap();
+        let mut requests = std::collections::VecDeque::from([request]);
+        let session_order = vec!["target".to_string()];
+        let mut pending = Vec::new();
+        let mut logger = ContextRefreshRecordingLog::default();
+        drain_context_refresh_requests_impl(
+            &mut requests,
+            &mut sessions,
+            &session_order,
+            &mut pending,
+            &mut logger,
+            now,
+            &|_| false,
+        );
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].clear_confirmed);
+        assert!(requests[0].restore_at.is_none());
+        assert_eq!(requests[0].clear_confirmed_input_at, Some(input_at));
+        drain_context_refresh_requests_impl(
+            &mut requests,
+            &mut sessions,
+            &session_order,
+            &mut pending,
+            &mut logger,
+            now + std::time::Duration::from_secs(1),
+            &|_| false,
+        );
+        assert!(!requests[0].clear_confirmed);
+        assert!(!String::from_utf8_lossy(&sessions.get("target").unwrap().backend().input_buf)
+            .contains("CONTEXT REFRESH"));
+    }
+
+    #[test]
+    fn test_context_refresh_clear_target_is_not_rebound() {
+        let now = Instant::now();
+        let mut sessions = SessionManager::new();
+        sessions
+            .add_session(context_refresh_mock_session("target"))
+            .unwrap();
+        sessions
+            .add_session(context_refresh_mock_session("other"))
+            .unwrap();
+        let mut requests = std::collections::VecDeque::from([context_refresh_request(now)]);
+        let mut session_order = vec!["target".to_string(), "other".to_string()];
+        let mut pending = Vec::new();
+        let mut logger = ContextRefreshRecordingLog::default();
+        drain_context_refresh_requests_impl(
+            &mut requests,
+            &mut sessions,
+            &session_order,
+            &mut pending,
+            &mut logger,
+            now,
+            &|_| false,
+        );
+        assert_eq!(requests[0].target_session_id.as_deref(), Some("target"));
+        sessions.kill_session("target").unwrap();
+        session_order = vec!["other".to_string()];
+        drain_context_refresh_requests_impl(
+            &mut requests,
+            &mut sessions,
+            &session_order,
+            &mut pending,
+            &mut logger,
+            now + std::time::Duration::from_secs(1),
+            &|_| false,
+        );
+        assert!(requests.is_empty());
+        assert!(sessions.get("other").unwrap().backend().input_buf.is_empty());
+        assert!(logger.0.iter().any(|event| {
+            event.session_id == "target"
+                && event.data == b"[CONTEXT-REFRESH] target gone, dropping request".to_vec()
+        }));
+    }
+
+    #[test]
+    fn test_context_refresh_target_gone_after_confirmation_drops_with_meta_log() {
+        let now = Instant::now();
+        let mut request = context_refresh_request(now);
+        request.clear_sent = true;
+        request.clear_confirmed = true;
+        request.clear_sent_at = Some(now);
+        request.clear_pre_fingerprint = Some(7);
+        request.target_session_id = Some("target".to_string());
+        request.restore_at = Some(now);
+        let mut requests = std::collections::VecDeque::from([request]);
+        let mut sessions = SessionManager::new();
+        sessions
+            .add_session(context_refresh_mock_session("target"))
+            .unwrap();
+        sessions
+            .add_session(context_refresh_mock_session("other"))
+            .unwrap();
+        sessions.kill_session("target").unwrap();
+        let session_order = vec!["other".to_string()];
+        let mut pending = Vec::new();
+        let mut logger = ContextRefreshRecordingLog::default();
+        drain_context_refresh_requests_impl(
+            &mut requests,
+            &mut sessions,
+            &session_order,
+            &mut pending,
+            &mut logger,
+            now,
+            &|_| false,
+        );
+        assert!(requests.is_empty());
+        assert!(sessions.get("other").unwrap().backend().input_buf.is_empty());
+        assert_eq!(logger.0.len(), 1);
+        assert_eq!(logger.0[0].session_id, "target");
+        assert_eq!(logger.0[0].direction, LogDirection::Meta);
+        assert_eq!(
+            logger.0[0].data,
+            b"[CONTEXT-REFRESH] target gone after confirmation, dropping request".to_vec()
+        );
+        drain_context_refresh_requests_impl(
+            &mut requests,
+            &mut sessions,
+            &session_order,
+            &mut pending,
+            &mut logger,
+            now,
+            &|_| false,
+        );
+        assert_eq!(logger.0.len(), 1);
     }
 
     // ── Chunk 3: reconcile_session_order ─────────────────────────────────────

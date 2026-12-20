@@ -60,6 +60,10 @@ impl PendingEnter {
         }
     }
 
+    pub(crate) fn injection_input_at(&self, session_id: &str, text: &str) -> Option<Instant> {
+        (self.session_id == session_id && self.text == text).then_some(self.input_at)
+    }
+
     /// Opt the exact configured STARTUP delivery into slow recovery.
     pub(crate) fn arm_startup_retry(&mut self, now: Instant) {
         self.startup = Some(StartupRetry {
@@ -178,11 +182,42 @@ fn framed_input_end(lines: &[String], start: usize) -> Option<usize> {
     .then_some(end)
 }
 
-const CONTEXT_REFRESH_SCREEN_TAIL_ROWS: usize = 8;
+const CONTEXT_REFRESH_CLEARED_TRACE: &str = "⎿  (cleared)";
+const CONTEXT_REFRESH_SPINNER_GLYPHS: &[char] = &[
+    '✻', '✽', '✾', '✿', '❀', '❁', '❃', '❋', '✺', '✹', '✸', '✷', '✶', '✵', '✴',
+    '✱', '✲', '✳', '✢', '⏺', '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏', '⠁',
+    '⠂', '⠄', '⡀', '⢀', '⠠', '⠐', '⠈', '⣾', '⣽', '⣻', '⢿', '⡿', '⣟',
+    '⣯', '⣷', '◐', '◓', '◑', '◒',
+];
 
 fn context_refresh_row_unknown(row: &str) -> bool {
     let row = row.to_ascii_lowercase();
-    row.contains("esc to interrupt") || row.contains("queue") || row.contains("pending")
+    row.contains("interrupt")
+        || row.contains("queue")
+        || row.contains("pending")
+        || row
+            .chars()
+            .any(|c| CONTEXT_REFRESH_SPINNER_GLYPHS.contains(&c))
+}
+
+fn context_refresh_cleared_trace(row: &str) -> bool {
+    row.trim() == CONTEXT_REFRESH_CLEARED_TRACE
+}
+
+pub(crate) fn screen_fingerprint(
+    rows: &[String],
+    cursor: (u16, u16),
+    cursor_hidden: bool,
+    synchronized_output: bool,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    rows.hash(&mut hasher);
+    cursor.hash(&mut hasher);
+    cursor_hidden.hash(&mut hasher);
+    synchronized_output.hash(&mut hasher);
+    hasher.finish()
 }
 
 pub(crate) fn post_clear_idle_screen(
@@ -202,8 +237,7 @@ pub(crate) fn post_clear_idle_screen(
         return false;
     }
     let content = &rows[..content_end];
-    let tail = &content[content.len().saturating_sub(CONTEXT_REFRESH_SCREEN_TAIL_ROWS)..];
-    if tail.iter().any(|row| row.contains('✻') || context_refresh_row_unknown(row)) {
+    if content.iter().any(|row| context_refresh_row_unknown(row)) {
         return false;
     }
     let Some(start) = content.iter().rposition(|line| prompt_input_column(line).is_some()) else {
@@ -218,6 +252,12 @@ pub(crate) fn post_clear_idle_screen(
     let Some(end) = framed_input_end(content, start) else {
         return false;
     };
+    if !content[..start]
+        .iter()
+        .any(|row| context_refresh_cleared_trace(row))
+    {
+        return false;
+    }
     let Some(bottom) = content.iter().rposition(|line| is_input_rule(line)) else {
         return false;
     };
@@ -227,12 +267,6 @@ pub(crate) fn post_clear_idle_screen(
         || content[footer + 1..]
             .iter()
             .any(|row| !row.trim().is_empty())
-    {
-        return false;
-    }
-    if content[footer..]
-        .iter()
-        .any(|row| context_refresh_row_unknown(row))
     {
         return false;
     }
@@ -249,20 +283,81 @@ pub(crate) fn post_clear_idle_screen(
     true
 }
 
-pub(crate) fn session_post_clear_idle<B: PtyBackend>(session: &PtySession<B>) -> bool {
+pub(crate) fn post_clear_idle_transition(
+    rows: &[String],
+    cursor: (u16, u16),
+    cursor_hidden: bool,
+    synchronized_output: bool,
+    pre_clear_fingerprint: u64,
+) -> bool {
+    screen_fingerprint(rows, cursor, cursor_hidden, synchronized_output) != pre_clear_fingerprint
+        && post_clear_idle_screen(rows, cursor, cursor_hidden, synchronized_output)
+}
+
+struct ContextRefreshScreenCapture {
+    rows: Vec<String>,
+    cursor: (u16, u16),
+    cursor_hidden: bool,
+    synchronized_output: bool,
+    fingerprint: u64,
+}
+
+fn capture_context_refresh_screen<B: PtyBackend>(
+    session: &PtySession<B>,
+) -> Option<ContextRefreshScreenCapture> {
     if session.status() != &SessionStatus::Running {
-        return false;
+        return None;
     }
     let mut screen = session.screen().screen().clone();
     screen.set_scrollback(0);
     let (_, cols) = screen.size();
+    if cols == 0 {
+        return None;
+    }
     let rows: Vec<String> = screen.rows(0, cols).collect();
-    post_clear_idle_screen(
-        &rows,
-        screen.cursor_position(),
-        screen.hide_cursor(),
-        screen.synchronized_output(),
-    )
+    let cursor = screen.cursor_position();
+    let cursor_hidden = screen.hide_cursor();
+    let synchronized_output = screen.synchronized_output();
+    let fingerprint = screen_fingerprint(&rows, cursor, cursor_hidden, synchronized_output);
+    Some(ContextRefreshScreenCapture {
+        rows,
+        cursor,
+        cursor_hidden,
+        synchronized_output,
+        fingerprint,
+    })
+}
+
+pub(crate) fn session_screen_fingerprint<B: PtyBackend>(
+    session: &PtySession<B>,
+) -> Option<u64> {
+    capture_context_refresh_screen(session).map(|capture| capture.fingerprint)
+}
+
+pub(crate) fn session_post_clear_idle<B: PtyBackend>(session: &PtySession<B>) -> bool {
+    capture_context_refresh_screen(session).is_some_and(|capture| {
+        post_clear_idle_screen(
+            &capture.rows,
+            capture.cursor,
+            capture.cursor_hidden,
+            capture.synchronized_output,
+        )
+    })
+}
+
+pub(crate) fn session_post_clear_idle_transition<B: PtyBackend>(
+    session: &PtySession<B>,
+    pre_clear_fingerprint: u64,
+) -> bool {
+    capture_context_refresh_screen(session).is_some_and(|capture| {
+        post_clear_idle_transition(
+            &capture.rows,
+            capture.cursor,
+            capture.cursor_hidden,
+            capture.synchronized_output,
+            pre_clear_fingerprint,
+        )
+    })
 }
 
 /// Require the latest identifiable prompt connected to the cursor, or the last
@@ -1243,6 +1338,13 @@ mod tests {
         screen.lines().map(str::to_string).collect()
     }
 
+    fn context_refresh_old_idle_rows() -> Vec<String> {
+        let mut rows = context_refresh_rows(CONTEXT_REFRESH_POST_CLEAR_SCREEN);
+        rows[0] = "  previous conversation".to_string();
+        rows[1] = "  ⎿  previous context".to_string();
+        rows
+    }
+
     #[test]
     fn context_refresh_mid_turn_fixture_is_not_cleared() {
         let rows = context_refresh_rows(CONTEXT_REFRESH_MID_TURN_SCREEN);
@@ -1299,9 +1401,86 @@ mod tests {
         queued[6] = "  ⏵⏵ queued message".to_string();
         assert!(!post_clear_idle_screen(&queued, (4, 2), false, false));
 
+        let mut footer_trace = base.clone();
+        footer_trace[0] = "  previous conversation".to_string();
+        footer_trace[1] = "  ⎿  previous context".to_string();
+        footer_trace[6] = "  ⎿  (cleared)".to_string();
+        assert!(!post_clear_idle_screen(&footer_trace, (4, 2), false, false));
+
         let mut nonempty = base;
         nonempty[4] = "❯ draft".to_string();
         assert!(!post_clear_idle_screen(&nonempty, (4, 2), false, false));
+    }
+
+    #[test]
+    fn context_refresh_unchanged_pre_enter_snapshot_never_confirms() {
+        let rows = context_refresh_rows(CONTEXT_REFRESH_POST_CLEAR_SCREEN);
+        let cursor = (4, 2);
+        let fingerprint = screen_fingerprint(&rows, cursor, false, false);
+        assert!(post_clear_idle_screen(&rows, cursor, false, false));
+        assert!(!post_clear_idle_transition(
+            &rows,
+            cursor,
+            false,
+            false,
+            fingerprint
+        ));
+    }
+
+    #[test]
+    fn context_refresh_unchanged_post_enter_old_idle_without_cleared_trace_never_confirms() {
+        let rows = context_refresh_old_idle_rows();
+        let cursor = (4, 2);
+        let fingerprint = screen_fingerprint(&rows, cursor, false, false);
+        assert!(!post_clear_idle_screen(&rows, cursor, false, false));
+        assert!(!post_clear_idle_transition(
+            &rows,
+            cursor,
+            false,
+            false,
+            fingerprint
+        ));
+        assert!(!post_clear_idle_transition(
+            &rows,
+            cursor,
+            false,
+            false,
+            fingerprint ^ 1
+        ));
+    }
+
+    #[test]
+    fn context_refresh_cleared_trace_plus_real_transition_confirms() {
+        let old_rows = context_refresh_old_idle_rows();
+        let rows = context_refresh_rows(CONTEXT_REFRESH_POST_CLEAR_SCREEN);
+        let cursor = (4, 2);
+        let fingerprint = screen_fingerprint(&old_rows, cursor, false, false);
+        assert!(post_clear_idle_screen(&rows, cursor, false, false));
+        assert!(post_clear_idle_transition(
+            &rows,
+            cursor,
+            false,
+            false,
+            fingerprint
+        ));
+    }
+
+    #[test]
+    fn context_refresh_activity_outside_old_tail_rejects() {
+        for marker in [
+            "✻ Sautéing…",
+            "⏺ Thinking…",
+            "✢ Thinking…",
+            "queue",
+            "pending",
+            "esc to interrupt",
+            "⠋",
+        ] {
+            let mut rows = vec![marker.to_string(), "ordinary history".to_string()];
+            rows.extend(context_refresh_rows(CONTEXT_REFRESH_POST_CLEAR_SCREEN));
+            assert_eq!(rows.len(), 9);
+            assert!(!post_clear_idle_screen(&rows, (6, 2), false, false));
+        }
     }
 
     #[test]
