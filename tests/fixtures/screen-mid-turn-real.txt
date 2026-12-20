@@ -1,0 +1,22 @@
+⏺ Lane-launch skill loaded. Setting up: opencode provider for chonk-nano, then worktree, base gate, brief. First the config and a model-field check
+  on chonk.cpp:
+
+  Thought for 11s, ran 3 shell commands 
+
+⏺ Provider config clear, endpoint verified with tool-shaped requests. Adding the provider and creating the worktree:
+
+  Thought for 3s, ran 3 shell commands 
+  
+⏺ Real mid-turn screen captured — note the composer is EMPTY even mid-turn; the discriminators are the spinner line + "esc to interrupt" footer.
+
+  Preparing fixture dir
+  ⎿  $ mkdir -p inputs/fixtures
+     echo saved-placeholder
+
+✻ Sautéing… (19m 40s · ↓ 48.4k tokens)
+  ⎿  Tip: Use /btw to ask a quick side question without interrupting Claude's current work
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt

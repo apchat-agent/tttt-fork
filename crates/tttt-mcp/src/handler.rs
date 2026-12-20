@@ -1216,6 +1216,9 @@ pub struct ContextRefreshRequest {
     pub clear_at: Instant,
     pub followup_delay: Duration,
     pub clear_sent: bool,
+    pub clear_confirmed: bool,
+    pub clear_sent_at: Option<Instant>,
+    pub target_session_id: Option<String>,
     pub restore_at: Option<Instant>,
 }
 
@@ -1307,6 +1310,9 @@ impl ContextRefreshToolHandler {
             clear_at: Instant::now() + clear_delay,
             followup_delay,
             clear_sent: false,
+            clear_confirmed: false,
+            clear_sent_at: None,
+            target_session_id: None,
             restore_at: None,
         };
         self.queue

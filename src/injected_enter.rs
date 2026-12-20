@@ -169,12 +169,100 @@ fn framed_input_end(lines: &[String], start: usize) -> Option<usize> {
     let top = lines[..bottom]
         .iter()
         .rposition(|line| is_input_rule(line))?;
+    let end = bottom.checked_sub(1)?;
     (top < start
         && start < bottom
         && lines[top + 1..start]
             .iter()
             .all(|line| line.trim().is_empty()))
-    .then_some(bottom - 1)
+    .then_some(end)
+}
+
+const CONTEXT_REFRESH_SCREEN_TAIL_ROWS: usize = 8;
+
+fn context_refresh_row_unknown(row: &str) -> bool {
+    let row = row.to_ascii_lowercase();
+    row.contains("esc to interrupt") || row.contains("queue") || row.contains("pending")
+}
+
+pub(crate) fn post_clear_idle_screen(
+    rows: &[String],
+    cursor: (u16, u16),
+    cursor_hidden: bool,
+    synchronized_output: bool,
+) -> bool {
+    if cursor_hidden || synchronized_output || rows.is_empty() {
+        return false;
+    }
+    let content_end = rows
+        .iter()
+        .rposition(|row| !row.trim().is_empty())
+        .map_or(0, |index| index + 1);
+    if content_end == 0 || usize::from(cursor.0) >= content_end {
+        return false;
+    }
+    let content = &rows[..content_end];
+    let tail = &content[content.len().saturating_sub(CONTEXT_REFRESH_SCREEN_TAIL_ROWS)..];
+    if tail.iter().any(|row| row.contains('✻') || context_refresh_row_unknown(row)) {
+        return false;
+    }
+    let Some(start) = content.iter().rposition(|line| prompt_input_column(line).is_some()) else {
+        return false;
+    };
+    let Some(input_col) = prompt_input_column(&content[start]) else {
+        return false;
+    };
+    if usize::from(input_col) > content[start].chars().count() + 1 {
+        return false;
+    }
+    let Some(end) = framed_input_end(content, start) else {
+        return false;
+    };
+    let Some(bottom) = content.iter().rposition(|line| is_input_rule(line)) else {
+        return false;
+    };
+    let footer = bottom + 1;
+    if footer >= content.len()
+        || content[footer].trim().is_empty()
+        || content[footer + 1..]
+            .iter()
+            .any(|row| !row.trim().is_empty())
+    {
+        return false;
+    }
+    if content[footer..]
+        .iter()
+        .any(|row| context_refresh_row_unknown(row))
+    {
+        return false;
+    }
+    for (row, line) in content.iter().enumerate().take(end + 1).skip(start) {
+        let col = if row == start {
+            usize::from(input_col)
+        } else {
+            0
+        };
+        if line.chars().skip(col).any(|c| !c.is_whitespace()) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn session_post_clear_idle<B: PtyBackend>(session: &PtySession<B>) -> bool {
+    if session.status() != &SessionStatus::Running {
+        return false;
+    }
+    let mut screen = session.screen().screen().clone();
+    screen.set_scrollback(0);
+    let (_, cols) = screen.size();
+    let rows: Vec<String> = screen.rows(0, cols).collect();
+    post_clear_idle_screen(
+        &rows,
+        screen.cursor_position(),
+        screen.hide_cursor(),
+        screen.synchronized_output(),
+    )
 }
 
 /// Require the latest identifiable prompt connected to the cursor, or the last
@@ -1144,6 +1232,76 @@ mod tests {
         assert_eq!(capture.screen.lines().nth(4), Some("❯\u{a0}"));
         assert!(is_input_rule(capture.screen.lines().nth(3).unwrap()));
         capture
+    }
+
+    const CONTEXT_REFRESH_MID_TURN_SCREEN: &str =
+        include_str!("../tests/fixtures/screen-mid-turn-real.txt");
+    const CONTEXT_REFRESH_POST_CLEAR_SCREEN: &str =
+        include_str!("../tests/fixtures/screen-post-clear.txt");
+
+    fn context_refresh_rows(screen: &str) -> Vec<String> {
+        screen.lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn context_refresh_mid_turn_fixture_is_not_cleared() {
+        let rows = context_refresh_rows(CONTEXT_REFRESH_MID_TURN_SCREEN);
+        assert!(rows.iter().any(|row| row.contains("✻ Sautéing")));
+        assert!(rows.iter().any(|row| row.contains("esc to interrupt")));
+        assert!(!post_clear_idle_screen(&rows, (19, 2), false, false));
+    }
+
+    #[test]
+    fn context_refresh_post_clear_fixture_is_cleared() {
+        let rows = context_refresh_rows(CONTEXT_REFRESH_POST_CLEAR_SCREEN);
+        assert!(post_clear_idle_screen(&rows, (4, 2), false, false));
+        let mut padded = rows.clone();
+        padded.resize(24, String::new());
+        assert!(post_clear_idle_screen(&padded, (4, 2), false, false));
+        let h = captured_screen_harness(CONTEXT_REFRESH_POST_CLEAR_SCREEN, "draft", (4, 2));
+        assert!(session_post_clear_idle(h.sessions.get("target").unwrap()));
+    }
+
+    #[test]
+    fn context_refresh_unknown_variants_stay_not_cleared() {
+        let base = context_refresh_rows(CONTEXT_REFRESH_POST_CLEAR_SCREEN);
+        assert!(!post_clear_idle_screen(
+            &["────────".to_string()],
+            (0, 0),
+            false,
+            false
+        ));
+        assert!(!post_clear_idle_screen(&base, (4, 2), true, false));
+        assert!(!post_clear_idle_screen(&base, (4, 2), false, true));
+
+        let mut spinner = base.clone();
+        spinner.insert(3, "✻ Sautéing… (18m 44s · ↓ 48.4k tokens)".to_string());
+        assert!(!post_clear_idle_screen(&spinner, (5, 2), false, false));
+        let mut spinner_without_footer = spinner.clone();
+        spinner_without_footer.truncate(7);
+        assert!(!post_clear_idle_screen(
+            &spinner_without_footer,
+            (5, 2),
+            false,
+            false
+        ));
+
+        let mut interrupt_footer = base.clone();
+        interrupt_footer[6] = "  ⏵⏵ bypass permissions on · esc to interrupt".to_string();
+        assert!(!post_clear_idle_screen(
+            &interrupt_footer,
+            (4, 2),
+            false,
+            false
+        ));
+
+        let mut queued = base.clone();
+        queued[6] = "  ⏵⏵ queued message".to_string();
+        assert!(!post_clear_idle_screen(&queued, (4, 2), false, false));
+
+        let mut nonempty = base;
+        nonempty[4] = "❯ draft".to_string();
+        assert!(!post_clear_idle_screen(&nonempty, (4, 2), false, false));
     }
 
     #[test]

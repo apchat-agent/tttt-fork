@@ -38,6 +38,7 @@ use tttt_tui::{
 /// During rapid updates (e.g., Claude Code redrawing history),
 /// we accumulate changes and only render once the burst settles.
 const RENDER_DEBOUNCE_MS: u64 = 50;
+const CONTEXT_REFRESH_CLEAR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 
 impl Drop for App {
@@ -342,20 +343,48 @@ fn reconcile_session_order(current: &[String], actual: &[String]) -> Vec<String>
     result
 }
 
-/// Advance one context refresh request. Returns true once both stages complete.
+/// Advance one context refresh request. Returns true once the request is complete or dropped.
 fn advance_context_refresh_request(
     request: &mut tttt_mcp::ContextRefreshRequest,
     now: Instant,
+    clear_confirmed: bool,
     mut inject: impl FnMut(&str, &str) -> bool,
 ) -> bool {
+    let mut clear_just_sent = false;
     if !request.clear_sent && now >= request.clear_at {
         if inject("/clear", "clear") {
             request.clear_sent = true;
-            request.restore_at = Some(now + request.followup_delay);
+            request.clear_confirmed = false;
+            request.clear_sent_at = Some(now);
+            request.restore_at = None;
+            clear_just_sent = true;
         }
+    }
+    if clear_just_sent {
+        return false;
+    }
+    if request.clear_sent && request.clear_sent_at.is_none() {
+        request.clear_confirmed = false;
+        return true;
+    }
+
+    if request.clear_sent && !request.clear_confirmed {
+        let Some(clear_sent_at) = request.clear_sent_at else {
+            return true;
+        };
+        if now >= clear_sent_at + CONTEXT_REFRESH_CLEAR_TIMEOUT {
+            return true;
+        }
+        if !clear_confirmed {
+            return false;
+        }
+        request.clear_confirmed = true;
+        request.restore_at = Some(now + request.followup_delay);
     }
 
     let restore_due = request.clear_sent
+        && request.clear_confirmed
+        && request.clear_sent_at.is_some()
         && request
             .restore_at
             .map(|deadline| now >= deadline)
@@ -3729,8 +3758,24 @@ impl App {
         );
     }
 
-    fn inject_context_refresh_text(&mut self, text: &str, stage: &str) -> bool {
-        let Some(session_id) = self.session_order.first().cloned() else {
+    fn context_refresh_clear_confirmed(&self, session_id: &str) -> bool {
+        let mgr = self.sessions.lock().unwrap();
+        let Ok(session) = mgr.get(session_id) else {
+            return false;
+        };
+        crate::injected_enter::session_post_clear_idle(session)
+    }
+
+    fn inject_context_refresh_text(
+        &mut self,
+        text: &str,
+        stage: &str,
+        target_session_id: Option<&str>,
+    ) -> bool {
+        let session_id = target_session_id
+            .map(str::to_owned)
+            .or_else(|| self.session_order.first().cloned());
+        let Some(session_id) = session_id else {
             return false;
         };
         let pending = {
@@ -3766,9 +3811,55 @@ impl App {
         let now = Instant::now();
         let mut remaining = std::collections::VecDeque::new();
         while let Some(mut request) = requests.pop_front() {
-            let complete = advance_context_refresh_request(&mut request, now, |text, stage| {
-                self.inject_context_refresh_text(text, stage)
-            });
+            let target_id = request
+                .target_session_id
+                .clone()
+                .or_else(|| self.session_order.first().cloned());
+            let log_session_id = target_id.clone().unwrap_or_default();
+            let was_confirmed = request.clear_confirmed;
+            let clear_was_sent = request.clear_sent;
+            let clear_sent_at = request.clear_sent_at;
+            let clear_confirmed = clear_was_sent
+                && !request.clear_confirmed
+                && target_id.as_deref().is_some_and(|session_id| {
+                    self.context_refresh_clear_confirmed(session_id)
+                });
+            let deadline_reached = clear_was_sent
+                && !request.clear_confirmed
+                && clear_sent_at.is_some_and(|sent| {
+                    now >= sent + CONTEXT_REFRESH_CLEAR_TIMEOUT
+                });
+            let complete = advance_context_refresh_request(
+                &mut request,
+                now,
+                clear_confirmed,
+                |text, stage| {
+                    self.inject_context_refresh_text(text, stage, target_id.as_deref())
+                },
+            );
+            if request.clear_sent && request.target_session_id.is_none() {
+                request.target_session_id = target_id;
+            }
+            if request.clear_confirmed && !was_confirmed {
+                if let Some(sent) = request.clear_sent_at {
+                    let _ = self.logger.log_event(&LogEvent::new(
+                        log_session_id.clone(),
+                        LogDirection::Meta,
+                        format!(
+                            "[CONTEXT-REFRESH] clear confirmed after {}s",
+                            now.saturating_duration_since(sent).as_secs()
+                        )
+                        .into_bytes(),
+                    ));
+                }
+            }
+            if deadline_reached {
+                let _ = self.logger.log_event(&LogEvent::new(
+                    log_session_id,
+                    LogDirection::Meta,
+                    b"[CONTEXT-REFRESH] clear not confirmed, dropping request".to_vec(),
+                ));
+            }
             if !complete {
                 remaining.push_back(request);
             }
@@ -5939,6 +6030,9 @@ mod tests {
             clear_at,
             followup_delay: std::time::Duration::from_secs(12),
             clear_sent: false,
+            clear_confirmed: false,
+            clear_sent_at: None,
+            target_session_id: None,
             restore_at: None,
         }
     }
@@ -5952,6 +6046,7 @@ mod tests {
         assert!(!advance_context_refresh_request(
             &mut request,
             start + std::time::Duration::from_secs(14),
+            false,
             |text, stage| {
                 injected.push((stage.to_string(), text.to_string()));
                 true
@@ -5963,20 +6058,58 @@ mod tests {
         assert!(!advance_context_refresh_request(
             &mut request,
             clear_time,
+            false,
             |text, stage| {
                 injected.push((stage.to_string(), text.to_string()));
                 true
             },
         ));
         assert_eq!(injected, vec![("clear".to_string(), "/clear".to_string())]);
+        assert!(request.clear_sent);
+        assert!(!request.clear_confirmed);
+        assert!(request.restore_at.is_none());
+
+        assert!(!advance_context_refresh_request(
+            &mut request,
+            clear_time + std::time::Duration::from_secs(12),
+            false,
+            |text, stage| {
+                injected.push((stage.to_string(), text.to_string()));
+                true
+            },
+        ));
+        assert_eq!(injected.len(), 1);
+
+        let confirmed_at = clear_time + std::time::Duration::from_secs(13);
+        assert!(!advance_context_refresh_request(
+            &mut request,
+            confirmed_at,
+            true,
+            |text, stage| {
+                injected.push((stage.to_string(), text.to_string()));
+                true
+            },
+        ));
+        assert!(request.clear_confirmed);
         assert_eq!(
             request.restore_at,
-            Some(clear_time + std::time::Duration::from_secs(12))
+            Some(confirmed_at + std::time::Duration::from_secs(12))
         );
+        assert!(!advance_context_refresh_request(
+            &mut request,
+            confirmed_at + std::time::Duration::from_secs(11),
+            true,
+            |text, stage| {
+                injected.push((stage.to_string(), text.to_string()));
+                true
+            },
+        ));
+        assert_eq!(injected.len(), 1);
 
         assert!(advance_context_refresh_request(
             &mut request,
-            clear_time + std::time::Duration::from_secs(12),
+            confirmed_at + std::time::Duration::from_secs(12),
+            true,
             |text, stage| {
                 injected.push((stage.to_string(), text.to_string()));
                 true
@@ -5994,10 +6127,38 @@ mod tests {
         assert!(!advance_context_refresh_request(
             &mut request,
             now,
+            false,
             |_text, _stage| false,
         ));
         assert!(!request.clear_sent);
         assert!(request.restore_at.is_none());
+    }
+
+    #[test]
+    fn test_context_refresh_drops_unconfirmed_clear_at_deadline() {
+        let start = Instant::now();
+        let mut request = context_refresh_request(start);
+        let mut injected = Vec::new();
+        assert!(!advance_context_refresh_request(
+            &mut request,
+            start,
+            false,
+            |text, stage| {
+                injected.push((stage.to_string(), text.to_string()));
+                true
+            },
+        ));
+        assert!(advance_context_refresh_request(
+            &mut request,
+            start + CONTEXT_REFRESH_CLEAR_TIMEOUT,
+            true,
+            |text, stage| {
+                injected.push((stage.to_string(), text.to_string()));
+                true
+            },
+        ));
+        assert_eq!(injected.len(), 1);
+        assert!(!request.clear_confirmed);
     }
 
     // ── Chunk 3: reconcile_session_order ─────────────────────────────────────
