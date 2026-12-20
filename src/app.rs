@@ -468,6 +468,23 @@ fn context_refresh_target_gone<B: tttt_pty::PtyBackend>(
     }
 }
 
+/// Record a park reason on a refresh request, logging only on change so a
+/// request held across many event-loop passes produces one meta line per
+/// distinct reason instead of one per pass. (2026-12-20: a silent park on the
+/// first live run of the confirmation gate cost a full refresh — the request
+/// sat queued for an hour with no log, no injection, and a healthy daemon.)
+fn note_context_refresh_park(
+    request: &mut tttt_mcp::ContextRefreshRequest,
+    logger: &mut impl LogSink,
+    session_id: &str,
+    note: String,
+) {
+    if request.park_note.as_deref() != Some(note.as_str()) {
+        context_refresh_log(logger, session_id.to_string(), format!("[CONTEXT-REFRESH] {note}"));
+        request.park_note = Some(note);
+    }
+}
+
 fn context_refresh_log(
     logger: &mut impl LogSink,
     session_id: String,
@@ -539,6 +556,10 @@ fn drain_context_refresh_requests_impl<B: tttt_pty::PtyBackend>(
                 };
                 context_refresh_log(logger, log_session_id, message);
             } else {
+                note_context_refresh_park(
+                    &mut request, logger, &log_session_id,
+                    "holding: no target session available (session_order empty)".to_string(),
+                );
                 remaining.push_back(request);
             }
             continue;
@@ -546,6 +567,10 @@ fn drain_context_refresh_requests_impl<B: tttt_pty::PtyBackend>(
 
         if context_refresh_target_gone(sessions, &target_id) {
             if request.target_session_id.is_none() && !request.clear_sent {
+                note_context_refresh_park(
+                    &mut request, logger, &log_session_id,
+                    format!("holding: target {target_id} not found or not running"),
+                );
                 remaining.push_back(request);
             } else {
                 let message = if request.clear_confirmed {
@@ -560,12 +585,20 @@ fn drain_context_refresh_requests_impl<B: tttt_pty::PtyBackend>(
 
         if request.clear_sent {
             if owned_targets.contains(&target_id) {
+                note_context_refresh_park(
+                    &mut request, logger, &log_session_id,
+                    format!("holding: refresh already in flight on {target_id}"),
+                );
                 remaining.push_back(request);
                 continue;
             }
             owned_targets.insert(target_id.clone());
         } else {
             if in_flight_targets.contains(&target_id) || owned_targets.contains(&target_id) {
+                note_context_refresh_park(
+                    &mut request, logger, &log_session_id,
+                    format!("holding: another refresh owns {target_id}"),
+                );
                 remaining.push_back(request);
                 continue;
             }
@@ -635,7 +668,28 @@ fn drain_context_refresh_requests_impl<B: tttt_pty::PtyBackend>(
                 )
             },
         );
+        if !request.clear_sent && now >= request.clear_at && pre_clear_fingerprint.is_none() {
+            note_context_refresh_park(
+                &mut request, logger, &log_session_id,
+                format!("holding: screen capture unavailable for {target_id}"),
+            );
+        } else if !request.clear_sent
+            && now >= request.clear_at
+            && pre_clear_fingerprint.is_some()
+        {
+            note_context_refresh_park(
+                &mut request, logger, &log_session_id,
+                format!("retrying: clear send failed for {target_id}"),
+            );
+        }
         if request.clear_sent && !clear_was_sent {
+            if let Some(note) = request.park_note.take() {
+                context_refresh_log(
+                    logger,
+                    log_session_id.clone(),
+                    format!("[CONTEXT-REFRESH] clear sent after holding: {note}"),
+                );
+            }
             request.target_session_id = Some(target_id.clone());
             if let Some(sent_at) = sessions
                 .get(&target_id)
@@ -6237,6 +6291,7 @@ mod tests {
             clear_confirmed_input_at: None,
             target_session_id: None,
             restore_at: None,
+            park_note: None,
         }
     }
 
@@ -6572,6 +6627,49 @@ mod tests {
         assert!(requests[0].clear_sent);
         assert_eq!(requests[0].target_session_id.as_deref(), Some("new"));
         assert!(sessions.get("new").unwrap().backend().input_buf.windows(6).any(|w| w == b"/clear"));
+    }
+
+    #[test]
+    fn test_context_refresh_unbound_target_park_logs_note_once() {
+        // 2026-12-20: the unbound+unsent park was completely silent — a parked
+        // refresh produced no log and no injection for an hour on the mini.
+        let now = Instant::now();
+        let mut request = context_refresh_request(now + std::time::Duration::from_secs(1));
+        let mut requests = std::collections::VecDeque::from([request]);
+        let mut sessions = SessionManager::new();
+        sessions
+            .add_session(context_refresh_mock_session("other"))
+            .unwrap();
+        let session_order = vec!["missing".to_string()];
+        let mut pending = Vec::new();
+        let mut logger = ContextRefreshRecordingLog::default();
+        drain_context_refresh_requests_impl(
+            &mut requests,
+            &mut sessions,
+            &session_order,
+            &mut pending,
+            &mut logger,
+            now + std::time::Duration::from_secs(2),
+            &|_| false,
+        );
+        assert_eq!(requests.len(), 1);
+        assert_eq!(logger.0.len(), 1);
+        assert_eq!(
+            logger.0[0].data,
+            b"[CONTEXT-REFRESH] holding: target missing not found or not running".to_vec()
+        );
+        // Same state again: the note is deduped, no second line.
+        drain_context_refresh_requests_impl(
+            &mut requests,
+            &mut sessions,
+            &session_order,
+            &mut pending,
+            &mut logger,
+            now + std::time::Duration::from_secs(3),
+            &|_| false,
+        );
+        assert_eq!(requests.len(), 1);
+        assert_eq!(logger.0.len(), 1);
     }
 
     #[test]

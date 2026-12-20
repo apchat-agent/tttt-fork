@@ -1222,6 +1222,9 @@ pub struct ContextRefreshRequest {
     pub clear_confirmed_input_at: Option<Instant>,
     pub target_session_id: Option<String>,
     pub restore_at: Option<Instant>,
+    /// Last park reason observed by the drain loop, for deduped meta logging.
+    /// `None` once the request proceeds normally again.
+    pub park_note: Option<String>,
 }
 
 pub type SharedContextRefreshQueue = Arc<Mutex<std::collections::VecDeque<ContextRefreshRequest>>>;
@@ -1318,6 +1321,7 @@ impl ContextRefreshToolHandler {
             clear_confirmed_input_at: None,
             target_session_id: None,
             restore_at: None,
+            park_note: None,
         };
         self.queue
             .lock()
